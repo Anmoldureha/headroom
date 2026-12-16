@@ -85,11 +85,12 @@ def test_proxy_provider_runtime_selects_targets_and_providers() -> None:
     assert runtime.select_passthrough_base_url({"x-goog-api-key": "test"}) == (
         "https://gemini.example"
     )
+    # A caller-named upstream is the route's business, never this helper's.
     assert (
         runtime.select_passthrough_base_url(
             {"api-key": "azure-key", "x-headroom-base-url": "https://azure.example/openai/"}
         )
-        == "https://azure.example/openai"
+        == "https://openai.example"
     )
     assert runtime.select_passthrough_base_url({}) == "https://openai.example"
 
@@ -113,7 +114,7 @@ def test_create_proxy_backend_uses_injected_backend_types() -> None:
         anyllm_provider="ignored",
         bedrock_region="us-east-1",
         logger=logger,
-        litellm_backend_cls=lambda provider, region: {
+        litellm_backend_cls=lambda provider, region, profile_name=None: {
             "kind": "litellm",
             "provider": provider,
             "region": region,

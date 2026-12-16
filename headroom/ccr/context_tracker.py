@@ -20,16 +20,57 @@ Example:
 
 from __future__ import annotations
 
-import json
+import hashlib
 import logging
 import re
 import time
+from collections import OrderedDict
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 
+from ..cache.compression_cache import _is_tool_result_message
 from ..cache.compression_store import get_compression_store
 
 logger = logging.getLogger(__name__)
+
+# Wrapper around injected proactive-expansion text. The proxy places this
+# block after the last cache breakpoint and strips it from the prefix-tracker
+# snapshot so a later overlay/restart never has to replay it (#4287).
+PROACTIVE_EXPANSION_OPEN_TAG = "<headroom_proactive_expansion>"
+PROACTIVE_EXPANSION_CLOSE_TAG = "</headroom_proactive_expansion>"
+
+
+def looks_like_claude_code_compact_summary(*texts: str | None) -> bool:
+    """Return true for Claude Code `/compact` continuation summaries.
+
+    Claude Code can carry a previous session forward by injecting a compact
+    conversation summary into a fresh session. Those summaries are already
+    context; tracking them for CCR proactive expansion makes Headroom re-add
+    stale session state to later turns. Keep this detector deliberately narrow
+    so ordinary tool output that happens to mention "summary" remains eligible.
+    """
+    combined = " ".join(text.strip() for text in texts if text and text.strip())
+    if not combined:
+        return False
+
+    normalized = " ".join(combined.lower().split())
+    has_summary = "summary" in normalized or "summarized" in normalized
+
+    if "this session is being continued from a previous conversation" in normalized and has_summary:
+        return True
+
+    if "conversation is summarized below" in normalized and (
+        "ran out of context" in normalized or "previous conversation" in normalized
+    ):
+        return True
+
+    return (
+        "/compact" in normalized
+        and "claude" in normalized
+        and has_summary
+        and ("conversation" in normalized or "session" in normalized)
+    )
 
 
 @dataclass
@@ -59,6 +100,95 @@ class CompressedContext:
     workspace_key: str  # Stable per-project identity (see ProjectResolver in storage_router)
 
 
+def _block_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(str(block.get("text", "")) for block in content if isinstance(block, dict))
+    return ""
+
+
+#: Occurrence of a marker outside a tool result when no turn anchors it (see marker_occurrences).
+TEXT_OCCURRENCE = "text"
+
+
+def _turn_anchor(message: dict[str, Any]) -> str | None:
+    """Identity of the turn ``message`` starts, or None if it starts none.
+
+    A turn starts at a user message that is not a tool-result continuation,
+    the same boundary ``apply_keep_last_turns`` trims on, so trimming keeps or
+    drops a turn whole and never changes the anchor of a turn it keeps. Only
+    the text is hashed: ``cache_control`` breakpoints move between requests.
+    """
+    if message.get("role") != "user" or _is_tool_result_message(message):
+        return None
+    text = _block_text(message.get("content"))
+    return "text:" + hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def marker_occurrences(
+    messages: list[dict[str, Any]], hashes: Collection[str]
+) -> dict[str, list[str]]:
+    """Where each CCR hash's marker sits in ``messages``, as stable identities.
+
+    A marker inside a ``tool_result`` is identified by its ``tool_use_id``,
+    which is unique per tool call and unchanged every time the client replays
+    the history. Used to age a tracked context by occurrence rather than by
+    content hash (#709): identical output in another conversation is the same
+    hash but a different occurrence.
+
+    A marker anywhere else is identified by the user message that started its
+    turn. Its message index would not do: the index moves when history is
+    trimmed (``apply_keep_last_turns``), and a moved index looks like a new
+    occurrence and revives an expired context. The turn's opening message
+    survives trimming unchanged, while a new conversation that produces the
+    same compressed text opens its turn with a different message, so it gets a
+    fresh age. Markers before any turn start share :data:`TEXT_OCCURRENCE`.
+
+    Only text that :meth:`CCRToolInjector.marker_hashes` recognises as a
+    marker counts, never a bare ``hash=<id>`` mention.
+    """
+    from .tool_injection import CCRToolInjector
+
+    scanner = CCRToolInjector()
+    found: dict[str, list[str]] = {h: [] for h in hashes}
+    text_occurrence = TEXT_OCCURRENCE
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        text_occurrence = _turn_anchor(message) or text_occurrence
+        content = message.get("content")
+        pieces: list[tuple[str, str]] = []
+        if isinstance(content, str):
+            pieces.append((text_occurrence, content))
+        elif isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "tool_result" and block.get("tool_use_id"):
+                    # Each nested text block on its own, as scan_for_markers
+                    # scans them: joining them would let one marker pattern
+                    # rescan the whole tool output from every block.
+                    occurrence = f"tool:{block['tool_use_id']}"
+                    nested = block.get("content")
+                    if isinstance(nested, str):
+                        pieces.append((occurrence, nested))
+                    elif isinstance(nested, list):
+                        for item in nested:
+                            if isinstance(item, dict) and item.get("type") == "text":
+                                pieces.append((occurrence, str(item.get("text", ""))))
+                elif block.get("type") == "text":
+                    pieces.append((text_occurrence, str(block.get("text", ""))))
+        for occurrence, text in pieces:
+            # Only a recognised marker is an occurrence, the same test
+            # scan_for_markers applies: a later message that merely mentions
+            # `hash=<id>` must not look like a fresh compression of it.
+            for hash_key in scanner.marker_hashes(text):
+                if hash_key in found and occurrence not in found[hash_key]:
+                    found[hash_key].append(occurrence)
+    return found
+
+
 @dataclass
 class ExpansionRecommendation:
     """Recommendation to expand compressed context."""
@@ -66,8 +196,6 @@ class ExpansionRecommendation:
     hash_key: str
     reason: str
     relevance_score: float
-    expand_full: bool = True  # True = expand all, False = search only
-    search_query: str | None = None
 
 
 @dataclass
@@ -91,6 +219,12 @@ class ContextTrackerConfig:
 
     # Maximum items to proactively expand per turn
     max_proactive_expansions: int = 2
+
+    # Maximum distance, in compressing turns, between a context's first
+    # tracking and the query (#709). Wall-clock age alone lets a fast agentic
+    # session re-inject output from many turns back; this gates on how far the
+    # conversation has moved instead. 0 disables the turn gate.
+    max_turn_distance: int = 10
 
 
 class ContextTracker:
@@ -127,6 +261,11 @@ class ContextTracker:
         self.config = config or ContextTrackerConfig()
         self._contexts: dict[str, CompressedContext] = {}
         self._turn_order: list[str] = []  # For LRU
+        # (hash, workspace, occurrence) -> (turn, timestamp) of first tracking.
+        # Age belongs to an occurrence of a marker, not to the content hash:
+        # identical output compressed in another conversation shares the hash
+        # but is a new occurrence and starts a fresh age (#709).
+        self._first_seen: OrderedDict[tuple[str, str, str], tuple[int, float]] = OrderedDict()
         self._current_turn: int = 0
 
     def track_compression(
@@ -140,6 +279,7 @@ class ContextTracker:
         workspace_key: str,
         query_context: str = "",
         sample_content: str = "",
+        occurrence_keys: Collection[str] | None = None,
     ) -> None:
         """Track a compression event.
 
@@ -156,14 +296,36 @@ class ContextTracker:
                 explicitly exercise the no-scoping path.
             query_context: The user query when compression happened.
             sample_content: Sample of the content for relevance matching.
+            occurrence_keys: Stable identities of where this hash's marker
+                sits in the request (see :func:`marker_occurrences`). A
+                replayed occurrence keeps the age of its first tracking; a
+                new one starts fresh. ``None`` treats the workspace as the
+                only occurrence.
         """
         if not self.config.enabled:
             return
 
+        if looks_like_claude_code_compact_summary(query_context, sample_content):
+            logger.debug(
+                "CCR Tracker: skipped Claude Code compact summary %s for proactive expansion",
+                hash_key,
+            )
+            return
+
+        # Every request re-sends the history, so the same hash is tracked again
+        # on each turn it stays in the conversation. Keep the turn and time it
+        # was first tracked: refreshing them made a context that never left the
+        # history look new forever, so neither the age gate nor the turn gate
+        # in analyze_query could ever fire (#709).
+        # The youngest occurrence in this request sets the age, so a fresh
+        # compression is never aged by an older one of the same output.
+        first_turn, first_time = self._first_seen_for(
+            hash_key, workspace_key, occurrence_keys, turn_number
+        )
         context = CompressedContext(
             hash_key=hash_key,
-            turn_number=turn_number,
-            timestamp=time.time(),
+            turn_number=first_turn,
+            timestamp=first_time,
             tool_name=tool_name,
             original_item_count=original_count,
             compressed_item_count=compressed_count,
@@ -182,6 +344,8 @@ class ContextTracker:
         while len(self._contexts) > self.config.max_tracked_contexts:
             oldest = self._turn_order.pop(0)
             del self._contexts[oldest]
+            for key in [key for key in self._first_seen if key[0] == oldest]:
+                del self._first_seen[key]
 
         self._current_turn = max(self._current_turn, turn_number)
 
@@ -190,12 +354,40 @@ class ContextTracker:
             f"({original_count} -> {compressed_count} items)"
         )
 
+    def _first_seen_for(
+        self,
+        hash_key: str,
+        workspace_key: str,
+        occurrence_keys: Collection[str] | None,
+        turn_number: int,
+    ) -> tuple[int, float]:
+        now = time.time()
+        occurrences = list(occurrence_keys) if occurrence_keys else [""]
+        youngest: tuple[int, float] | None = None
+        for occurrence in occurrences:
+            key = (hash_key, workspace_key, occurrence)
+            seen = self._first_seen.get(key)
+            if seen is None:
+                seen = (turn_number, now)
+                self._first_seen[key] = seen
+            else:
+                self._first_seen.move_to_end(key)
+            if youngest is None or seen[1] > youngest[1]:
+                youngest = seen
+        # Bounded like the contexts: one hash can recur many times.
+        limit = self.config.max_tracked_contexts * 20
+        while len(self._first_seen) > limit:
+            self._first_seen.popitem(last=False)
+        assert youngest is not None
+        return youngest
+
     def analyze_query(
         self,
         query: str,
         current_turn: int | None = None,
         *,
         workspace_key: str,
+        present_hashes: Collection[str] | None = None,
     ) -> list[ExpansionRecommendation]:
         """Analyze a query to find relevant compressed contexts.
 
@@ -210,6 +402,13 @@ class ContextTracker:
                 a workspace before invoking; the empty string short-
                 circuits to an empty result set rather than matching
                 empty-keyed test contexts to avoid accidental crossover.
+            present_hashes: CCR hashes whose markers appear in the request
+                being answered. When given, only those contexts may expand.
+                One workspace can serve several live conversations at once
+                (a Claude Code lead and its teammates share a cwd), and a
+                compression the requesting conversation never received is
+                another conversation's tool output, not context it lost
+                (#1174). ``None`` skips this filter.
 
         Returns:
             List of expansion recommendations, sorted by relevance.
@@ -242,10 +441,19 @@ class ContextTracker:
             # the current request resolved to.
             if context.workspace_key != workspace_key:
                 continue
+            if present_hashes is not None and hash_key not in present_hashes:
+                continue
 
             # Check age
             age = now - context.timestamp
             if age > self.config.max_context_age_seconds:
+                continue
+
+            # Check conversational distance (#709): in a fast agentic session
+            # many compressing turns fit inside the wall-clock window.
+            turn_distance = max(0, self._current_turn - context.turn_number)
+            max_turns = self.config.max_turn_distance
+            if max_turns > 0 and turn_distance > max_turns:
                 continue
 
             # Calculate relevance
@@ -255,19 +463,17 @@ class ContextTracker:
             age_factor = 1.0 - (age / self.config.max_context_age_seconds) * 0.5
             relevance *= age_factor
 
-            if relevance >= self.config.relevance_threshold:
-                # Determine if full expansion or search
-                expand_full, search_query = self._determine_expansion_type(
-                    query, context, relevance
-                )
+            # Turn discount, same shape: up to 50% off at the distance limit,
+            # so a context near the limit needs a strong match to survive.
+            if max_turns > 0:
+                relevance *= 1.0 - (turn_distance / max_turns) * 0.5
 
+            if relevance >= self.config.relevance_threshold:
                 recommendations.append(
                     ExpansionRecommendation(
                         hash_key=hash_key,
                         reason=self._generate_reason(query, context, relevance),
                         relevance_score=relevance,
-                        expand_full=expand_full,
-                        search_query=search_query,
                     )
                 )
 
@@ -436,39 +642,6 @@ class ContextTracker:
 
         return [w for w in words if w not in stop_words and len(w) >= 2]
 
-    def _determine_expansion_type(
-        self,
-        query: str,
-        context: CompressedContext,
-        relevance: float,
-    ) -> tuple[bool, str | None]:
-        """Determine whether to do full expansion or search.
-
-        Returns:
-            Tuple of (expand_full, search_query)
-        """
-        # High relevance + small original count = full expansion
-        if relevance > 0.6 or context.original_item_count <= 50:
-            return True, None
-
-        # Extract specific search terms from query
-        keywords = self._extract_keywords(query.lower())
-
-        # Filter to most specific keywords (longer, less common)
-        specific_keywords = [
-            k
-            for k in keywords
-            if len(k) >= 4 and k not in {"file", "code", "show", "find", "list", "what"}
-        ]
-
-        if specific_keywords:
-            # Use top keywords as search query
-            search_query = " ".join(specific_keywords[:3])
-            return False, search_query
-
-        # Default to full expansion if we can't form a good search
-        return True, None
-
     def _generate_reason(
         self,
         query: str,
@@ -509,39 +682,23 @@ class ContextTracker:
 
         for rec in recommendations:
             try:
-                if rec.expand_full:
-                    entry = store.retrieve(rec.hash_key)
-                    if entry:
-                        results.append(
-                            {
-                                "hash": rec.hash_key,
-                                "type": "full",
-                                "content": entry.original_content,
-                                "item_count": entry.original_item_count,
-                                "reason": rec.reason,
-                            }
-                        )
-                        logger.info(
-                            f"CCR Tracker: Proactively expanded {rec.hash_key} "
-                            f"({entry.original_item_count} items)"
-                        )
-                else:
-                    search_results = store.search(rec.hash_key, rec.search_query or "")
-                    if search_results:
-                        results.append(
-                            {
-                                "hash": rec.hash_key,
-                                "type": "search",
-                                "query": rec.search_query,
-                                "content": search_results,
-                                "item_count": len(search_results),
-                                "reason": rec.reason,
-                            }
-                        )
-                        logger.info(
-                            f"CCR Tracker: Proactive search in {rec.hash_key} "
-                            f"for '{rec.search_query}' ({len(search_results)} results)"
-                        )
+                # Retrieval is by hash: proactive expansion always restores the
+                # full original content (no partial/search expansion).
+                entry = store.retrieve(rec.hash_key)
+                if entry:
+                    results.append(
+                        {
+                            "hash": rec.hash_key,
+                            "type": "full",
+                            "content": entry.original_content,
+                            "item_count": entry.original_item_count,
+                            "reason": rec.reason,
+                        }
+                    )
+                    logger.info(
+                        f"CCR Tracker: Proactively expanded {rec.hash_key} "
+                        f"({entry.original_item_count} items)"
+                    )
             except Exception as e:
                 logger.warning(f"CCR Tracker: Failed to expand {rec.hash_key}: {e}")
 
@@ -577,19 +734,15 @@ class ContextTracker:
         parts = [header]
 
         for exp in expansions:
-            if exp["type"] == "full":
-                parts.append(f"\n--- Expanded from earlier ({exp['reason']}) ---")
-                parts.append(exp["content"])
-            else:
-                parts.append(f"\n--- Search results for '{exp['query']}' ({exp['reason']}) ---")
-                if isinstance(exp["content"], list):
-                    parts.append(json.dumps(exp["content"], indent=2))
-                else:
-                    parts.append(str(exp["content"]))
+            # Expansions are always full (retrieval is by hash).
+            parts.append(f"\n--- Expanded from earlier ({exp['reason']}) ---")
+            parts.append(exp["content"])
 
-        parts.append("\n[End Proactive Expansion]")
-
-        return "\n".join(parts)
+        parts.append("[End Proactive Expansion]")
+        body = "\n".join(parts)
+        # Escape any stray close tag in payload to prevent wrapper boundary forgery
+        body = body.replace(PROACTIVE_EXPANSION_CLOSE_TAG, "<\\/headroom_proactive_expansion>")
+        return f"{PROACTIVE_EXPANSION_OPEN_TAG}\n{body}\n{PROACTIVE_EXPANSION_CLOSE_TAG}"
 
     def get_tracked_hashes(self) -> list[str]:
         """Get list of currently tracked hashes."""
@@ -621,6 +774,7 @@ class ContextTracker:
         """Clear all tracked contexts."""
         self._contexts.clear()
         self._turn_order.clear()
+        self._first_seen.clear()
         self._current_turn = 0
 
 

@@ -55,6 +55,20 @@ class SyncResult:
     duration_ms: float = 0
 
 
+def _content_hash(content: str) -> str:
+    """Identity of a memory for sync, the same for a DB row and its file copy.
+
+    Agent files do not keep edge whitespace or CR line endings: adapters strip
+    what they read and text-mode reads turn CRLF into LF. Hashing the stored
+    string as-is made such a row look absent from the file it was exported to,
+    so it was imported back as a duplicate and re-exported on every sync
+    (#5144). Stored content is never rewritten; only the comparison is
+    normalised.
+    """
+    canonical = content.replace("\r\n", "\n").replace("\r", "\n").strip()
+    return hashlib.sha256(canonical.encode()).hexdigest()[:16]
+
+
 @dataclass
 class AgentMemory:
     """A memory entry read from an agent's native format."""
@@ -67,7 +81,7 @@ class AgentMemory:
 
     def __post_init__(self) -> None:
         if not self.content_hash:
-            self.content_hash = hashlib.sha256(self.content.encode()).hexdigest()[:16]
+            self.content_hash = _content_hash(self.content)
 
 
 # ---------------------------------------------------------------------------
@@ -132,20 +146,37 @@ def _load_sync_state(state_path: Path) -> dict[str, Any]:
 
 
 def _save_sync_state(state_path: Path, state: dict[str, Any]) -> None:
-    """Save sync state to disk."""
+    """Save sync state to disk (skipped in stateless mode)."""
+    if not _paths.persistence_allowed("memory sync state"):
+        return
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8", newline="\n")
 
 
 def _db_fingerprint(memories: list[Any]) -> str:
-    """Compute a fast fingerprint of DB state."""
+    """Fingerprint the fields that affect sync for every returned memory."""
     if not memories:
         return "empty"
-    # Hash: count + most recent created_at
-    parts = [str(len(memories))]
-    for m in memories[:5]:  # Sample first 5 for speed
-        parts.append(getattr(m, "id", "")[:8])
-    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+    # IDs and row count stay unchanged on in-place edits. Sampling also misses
+    # changes outside the newest rows. Hash the already-fetched snapshot using
+    # the content and export/lineage fields, without volatile access counters.
+    rows = []
+    for memory in memories:
+        meta = memory.metadata or {}
+        rows.append(
+            (
+                memory.id,
+                memory.content,
+                getattr(memory, "category", "") or "",
+                getattr(memory, "importance", 0.5),
+                str(memory.created_at),
+                meta.get("source_agent", "unknown"),
+                meta.get("sync_direction", ""),
+                meta.get("content_hash", ""),
+            )
+        )
+    payload = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -186,7 +217,7 @@ async def sync(
         prev = state.get(adapter_key, {})
 
         current_agent_fp = adapter.fingerprint()
-        all_memories = await backend.get_user_memories(user_id, limit=500)
+        all_memories = await backend.get_user_memories(user_id, limit=None)
         current_db_fp = _db_fingerprint(all_memories)
 
         if (
@@ -199,7 +230,7 @@ async def sync(
             )
             return result
     else:
-        all_memories = await backend.get_user_memories(user_id, limit=500)
+        all_memories = await backend.get_user_memories(user_id, limit=None)
 
     # --- Phase 1: Import (agent files → DB) ---
     result.imported = await sync_import(backend, adapter, user_id, all_memories)
@@ -207,7 +238,7 @@ async def sync(
     # --- Phase 2: Export (DB → agent files) ---
     # Re-fetch if imports happened (new entries)
     if result.imported > 0:
-        all_memories = await backend.get_user_memories(user_id, limit=500)
+        all_memories = await backend.get_user_memories(user_id, limit=None)
     result.exported = await sync_export(backend, adapter, user_id, all_memories)
 
     # --- Update sync state ---
@@ -243,7 +274,7 @@ async def sync_import(
 
     # Build set of existing content hashes for dedup
     if existing_memories is None:
-        existing_memories = await backend.get_user_memories(user_id, limit=500)
+        existing_memories = await backend.get_user_memories(user_id, limit=None)
 
     existing_hashes: set[str] = set()
     for mem in existing_memories:
@@ -251,7 +282,7 @@ async def sync_import(
         if h:
             existing_hashes.add(h)
         # Also hash the content directly for safety
-        existing_hashes.add(hashlib.sha256(mem.content.encode()).hexdigest()[:16])
+        existing_hashes.add(_content_hash(mem.content))
 
     imported = 0
     for am in agent_memories:
@@ -288,7 +319,7 @@ async def sync_export(
 ) -> int:
     """Export: DB → agent files. Returns count exported."""
     if existing_memories is None:
-        existing_memories = await backend.get_user_memories(user_id, limit=500)
+        existing_memories = await backend.get_user_memories(user_id, limit=None)
 
     if not existing_memories:
         return 0
@@ -300,7 +331,7 @@ async def sync_export(
     # Find memories to export (not already in agent, not imported FROM this agent)
     to_export: list[dict[str, Any]] = []
     for mem in existing_memories:
-        content_hash = hashlib.sha256(mem.content.encode()).hexdigest()[:16]
+        content_hash = _content_hash(mem.content)
 
         # Skip if agent already has it
         if content_hash in agent_hashes:
@@ -328,6 +359,9 @@ async def sync_export(
                 else str(mem.created_at),
             }
         )
+        # A later row with the same identity is the same memory; queueing it
+        # too would write a second file wherever the adapter names it differently.
+        agent_hashes.add(content_hash)
 
     if not to_export:
         return 0
@@ -341,6 +375,21 @@ async def sync_export(
 # ---------------------------------------------------------------------------
 # CLI entry point: python -m headroom.memory.sync --db ... --user ... --agent ...
 # ---------------------------------------------------------------------------
+
+
+def _build_sync_backend(db_path: str) -> Any:
+    """Build the memory backend used by the sync subprocess.
+
+    Match the proxy MCP server (see ``headroom/memory/mcp_server.py``): use the
+    torch-free ONNX embedder so ``wrap --memory`` sync works on the proxy extras
+    without sentence-transformers/PyTorch (#1092). It loads the same
+    ``all-MiniLM-L6-v2`` 384-dim model as the local embedder, so vectors stay
+    compatible with what the proxy writes — no DB migration.
+    """
+    from headroom.memory.backends.local import LocalBackend, LocalBackendConfig
+
+    config = LocalBackendConfig(db_path=db_path, embedder_backend="onnx")
+    return LocalBackend(config)
 
 
 def main() -> None:
@@ -358,10 +407,7 @@ def main() -> None:
     import json as _json
 
     async def _run() -> None:
-        from headroom.memory.backends.local import LocalBackend, LocalBackendConfig
-
-        config = LocalBackendConfig(db_path=args.db)
-        backend = LocalBackend(config)
+        backend = _build_sync_backend(args.db)
         await backend._ensure_initialized()
 
         if args.agent == "claude":

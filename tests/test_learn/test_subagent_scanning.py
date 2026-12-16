@@ -16,7 +16,7 @@ from headroom.learn.models import ProjectInfo
 from headroom.learn.plugins.claude import ClaudeCodePlugin
 
 
-def _write_session(path: Path, out: str = "x" * 400) -> None:
+def _write_session(path: Path, out: str | list = "x" * 400) -> None:
     """Write a minimal Claude Code session: one tool_use paired with a result."""
     lines = [
         {
@@ -40,6 +40,61 @@ def _write_session(path: Path, out: str = "x" * 400) -> None:
     ]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(json.dumps(line) for line in lines))
+
+
+def test_scan_survives_null_message_line(tmp_path: Path) -> None:
+    # A single line with an explicit {"message": null} must not crash the scan
+    # (the per-file guard only catches OSError/UnicodeDecodeError, so an
+    # AttributeError here would abort the whole `learn` run). The valid tool_use
+    # pair around it must still be parsed.
+    path = tmp_path / "main-uuid.jsonl"
+    lines = [
+        {"type": "assistant", "message": None},
+        {
+            "type": "assistant",
+            "message": {
+                "usage": {"input_tokens": 100, "output_tokens": 10},
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "u1",
+                        "name": "Read",
+                        "input": {"file_path": "/a.py"},
+                    }
+                ],
+            },
+        },
+        {"type": "user", "message": None},
+        {
+            "type": "user",
+            "message": {
+                "content": [{"type": "tool_result", "tool_use_id": "u1", "content": "x" * 400}]
+            },
+        },
+    ]
+    path.write_text("\n".join(json.dumps(line) for line in lines))
+
+    plugin = ClaudeCodePlugin()
+    session = plugin._scan_session(path)
+
+    assert session is not None
+    assert len(session.tool_calls) == 1
+    assert session.total_input_tokens == 100
+
+
+def test_list_tool_result_content_is_read_as_its_text(tmp_path: Path) -> None:
+    # MCP, Agent and image Read results are stored as a list of blocks. The
+    # output is their text, not the list's repr with an image's base64 in it.
+    path = tmp_path / "main-uuid.jsonl"
+    image = {"type": "image", "source": {"type": "base64", "data": "A" * 4000}}
+    _write_session(path, out=[{"type": "text", "text": "Error: not found"}, image])
+
+    session = ClaudeCodePlugin()._scan_session(path)
+
+    assert session is not None
+    (call,) = session.tool_calls
+    assert call.output == "Error: not found"
+    assert call.output_bytes == len("Error: not found")
 
 
 def test_scan_project_discovers_subagent_and_workflow_transcripts(tmp_path: Path) -> None:

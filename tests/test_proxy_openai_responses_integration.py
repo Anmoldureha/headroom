@@ -13,9 +13,10 @@ import os
 import pytest
 
 # Skip entire module if no API key
-pytestmark = pytest.mark.skipif(
-    not os.environ.get("OPENAI_API_KEY"), reason="OPENAI_API_KEY not set"
-)
+pytestmark = [
+    pytest.mark.live,
+    pytest.mark.skipif(not os.environ.get("OPENAI_API_KEY"), reason="OPENAI_API_KEY not set"),
+]
 
 pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
@@ -297,8 +298,7 @@ class TestOpenAIResponsesCompression:
         assert response.status_code == 200
 
         stats = openai_responses_client.get("/stats").json()
-        # With bypass, proxy compression should not save tokens. The headline
-        # saved count may include RTK CLI savings from the developer shell.
+        # With bypass, proxy compression should not save tokens.
         assert stats["tokens"]["proxy_compression_saved"] == 0
 
 

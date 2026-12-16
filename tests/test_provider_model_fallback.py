@@ -1,6 +1,7 @@
 """Tests for provider model fallback and configuration."""
 
 import json
+import logging
 import os
 import tempfile
 from pathlib import Path
@@ -15,6 +16,7 @@ from headroom.providers.anthropic import (
 from headroom.providers.anthropic import (
     _load_custom_model_config as anthropic_load_config,
 )
+from headroom.providers.google import GeminiTokenCounter, GoogleProvider
 from headroom.providers.openai import (
     OpenAIProvider,
     _infer_model_family,
@@ -22,6 +24,70 @@ from headroom.providers.openai import (
 from headroom.providers.openai import (
     _load_custom_model_config as openai_load_config,
 )
+
+
+@pytest.fixture(autouse=True)
+def _default_workspace(monkeypatch):
+    """These tests point HOME / Path.home() at a tmp dir and read the default
+    ``~/.headroom`` layout; the suite-wide workspace override would hide it."""
+    monkeypatch.delenv("HEADROOM_WORKSPACE_DIR", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_developer_models_config(monkeypatch, tmp_path):
+    """Keep the developer's own ``models.json`` out of these tests.
+
+    Both loaders read ``~/.headroom/config/models.json`` (and the legacy
+    ``~/.headroom/models.json``) whenever it exists. The conftest scrub clears
+    ``HEADROOM_*`` but leaves ``Path.home()`` real, so on a machine with that
+    file its rows leaked into every test asserting on the loaded config.
+    Tests that need a config file still patch ``Path.home`` themselves; their
+    patch wins inside the test.
+    """
+    empty_home = tmp_path / "home"
+    empty_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: empty_home))
+
+
+class TestGoogleModelFallback:
+    """Tests for Google provider model fallback."""
+
+    def test_future_gemini_model_uses_registry_family_fallback(self):
+        """Future Gemini models should not hard-fail token counting."""
+        provider = GoogleProvider()
+
+        with patch("headroom.models.registry.get_model_pricing", return_value=None):
+            assert provider.supports_model("gemini-3-pro-preview")
+            assert provider.get_context_limit("gemini-3-pro-preview") == 1000000
+            assert isinstance(
+                provider.get_token_counter("gemini-3-pro-preview"),
+                GeminiTokenCounter,
+            )
+
+    def test_litellm_prefixed_gemini_model_uses_registry_family_fallback(self):
+        """LiteLLM-style Gemini ids should resolve through the Google provider."""
+        provider = GoogleProvider()
+
+        with patch("headroom.models.registry.get_model_pricing", return_value=None):
+            assert provider.supports_model("gemini/gemini-3-pro-preview")
+            assert provider.get_context_limit("gemini/gemini-3-pro-preview") == 1000000
+
+    def test_google_legacy_context_limits_are_preserved(self):
+        """Moving lookup through ModelRegistry must keep legacy Gemini limits."""
+        provider = GoogleProvider()
+
+        with patch("headroom.models.registry.get_model_pricing", return_value=None):
+            assert provider.get_context_limit("gemini-1.5-pro-latest") == 2000000
+            assert provider.get_context_limit("gemini-1.0-pro") == 32768
+
+    def test_unknown_non_gemini_model_still_rejected(self):
+        """The Google provider should not claim unrelated unknown models."""
+        provider = GoogleProvider()
+
+        assert not provider.supports_model("not-a-google-model")
+        assert not provider.supports_model("gpt-4o")
+        with pytest.raises(ValueError):
+            provider.get_token_counter("not-a-google-model")
 
 
 class TestAnthropicModelFallback:
@@ -48,21 +114,21 @@ class TestAnthropicModelFallback:
         provider = AnthropicProvider()
 
         # Future opus model should infer 200K and opus pricing
-        limit = provider.get_context_limit("claude-opus-5-20260101")
+        limit = provider.get_context_limit("claude-opus-6-20270101")
         assert limit == 200000
 
-        pricing = provider._get_pricing("claude-opus-5-20260101")
-        assert pricing["input"] == 15.00
-        assert pricing["output"] == 75.00
+        pricing = provider._get_pricing("claude-opus-6-20270101")
+        assert pricing["input"] == 5.00
+        assert pricing["output"] == 25.00
 
     def test_pattern_based_inference_sonnet(self):
         """Test pattern-based inference for sonnet models."""
         provider = AnthropicProvider()
 
-        limit = provider.get_context_limit("claude-sonnet-5-20260101")
+        limit = provider.get_context_limit("claude-sonnet-6-20260101")
         assert limit == 200000
 
-        pricing = provider._get_pricing("claude-sonnet-5-20260101")
+        pricing = provider._get_pricing("claude-sonnet-6-20260101")
         assert pricing["input"] == 3.00
         assert pricing["output"] == 15.00
 
@@ -70,12 +136,33 @@ class TestAnthropicModelFallback:
         """Test pattern-based inference for haiku models."""
         provider = AnthropicProvider()
 
-        limit = provider.get_context_limit("claude-haiku-5-20260101")
+        limit = provider.get_context_limit("claude-haiku-6-20270101")
         assert limit == 200000
 
-        pricing = provider._get_pricing("claude-haiku-5-20260101")
+        pricing = provider._get_pricing("claude-haiku-6-20270101")
         assert pricing["input"] == 0.80
         assert pricing["output"] == 4.00
+
+    def test_pattern_based_inference_fable(self, monkeypatch):
+        """A future Fable model gets the 1M window and the latest Fable rates.
+
+        Every Fable release so far has a 1M window; before the fable tier an
+        unlisted one fell back to the 200K, Sonnet-priced Claude default.
+        LiteLLM is switched off because its ``get_model_info`` answers 200K for
+        any unknown ``claude-*`` id, which would mask the tier.
+        """
+        import headroom.providers.anthropic as anthropic_module
+
+        monkeypatch.setattr(anthropic_module, "_get_litellm_clients", lambda: (None, None))
+        provider = AnthropicProvider()
+
+        limit = provider.get_context_limit("claude-fable-6-20270101")
+        assert limit == 1_000_000
+
+        pricing = provider._get_pricing("claude-fable-6-20270101")
+        assert pricing["input"] == 8.00
+        assert pricing["output"] == 40.00
+        assert pricing["cached_input"] == 0.20
 
     def test_unknown_claude_model_fallback(self):
         """Test fallback for unknown Claude models."""
@@ -102,6 +189,7 @@ class TestAnthropicModelFallback:
         assert _infer_model_tier("claude-sonnet-4-20250514") == "sonnet"
         assert _infer_model_tier("claude-haiku-4-5-20251001") == "haiku"
         assert _infer_model_tier("claude-3-5-sonnet-latest") == "sonnet"
+        assert _infer_model_tier("claude-fable-6-20270101") == "fable"
         assert _infer_model_tier("CLAUDE-OPUS-FUTURE") == "opus"  # Case insensitive
         assert _infer_model_tier("some-other-model") is None
 
@@ -117,9 +205,9 @@ class TestAnthropicModelFallback:
 
         # Claude Opus 4.5
         pricing = provider._get_pricing("claude-opus-4-5-20251101")
-        assert pricing["input"] == 15.00
-        assert pricing["output"] == 75.00
-        assert pricing["cached_input"] == 1.50
+        assert pricing["input"] == 5.00
+        assert pricing["output"] == 25.00
+        assert pricing["cached_input"] == 0.50
 
     def test_cost_estimation_for_new_models(self):
         """Test cost estimation works for new models."""
@@ -132,8 +220,8 @@ class TestAnthropicModelFallback:
             cached_tokens=0,
         )
 
-        # $15/1M input + $75/1M * 0.1M output = $15 + $7.5 = $22.5
-        assert cost == pytest.approx(22.5, rel=0.01)
+        # $5/1M input + $25/1M * 0.1M output = $5 + $2.5 = $7.5
+        assert cost == pytest.approx(7.5, rel=0.01)
 
 
 class TestAnthropicConfigLoading:
@@ -195,6 +283,70 @@ class TestAnthropicConfigLoading:
                     # Env var should win
                     assert loaded["context_limits"]["test-model"] == 100000
 
+    @pytest.mark.parametrize("raw", ["[1, 2, 3]", '"gpt-4"', "42", "true", "null"])
+    def test_non_object_env_var_falls_back_to_defaults(self, raw):
+        """A valid-JSON-but-not-an-object env var must warn and use defaults,
+        not crash provider init with AttributeError on ``loaded.get``."""
+        with patch.dict(os.environ, {"HEADROOM_MODEL_LIMITS": raw}):
+            loaded = anthropic_load_config()
+            assert loaded == {"context_limits": {}, "pricing": {}}
+
+    def test_flat_shape_env_var_warns_that_it_had_no_effect(self, caplog):
+        """A JSON *object* using the intuitive-but-wrong flat shape
+        ``{"my-model": 262144}`` is silently ignored by the loader.
+
+        The unknown-model warning tells operators to "set HEADROOM_MODEL_LIMITS",
+        so the flat shape is the natural first guess. Without a diagnostic the
+        operator sees the conservative default silently persist and has no way
+        to tell the config was never applied. Assert we now say so explicitly.
+        """
+        with patch.dict(os.environ, {"HEADROOM_MODEL_LIMITS": '{"qwen3.8": 262144}'}):
+            with caplog.at_level(logging.WARNING, logger="headroom.providers.anthropic"):
+                loaded = anthropic_load_config()
+        assert loaded == {"context_limits": {}, "pricing": {}}
+        assert "NO EFFECT" in caplog.text
+        assert "context_limits" in caplog.text
+
+    def test_correct_shape_env_var_does_not_warn(self, caplog):
+        """The documented nested shape must apply cleanly and stay silent."""
+        cfg = '{"context_limits": {"qwen3.8": 262144}}'
+        with patch.dict(os.environ, {"HEADROOM_MODEL_LIMITS": cfg}):
+            with caplog.at_level(logging.WARNING, logger="headroom.providers.anthropic"):
+                loaded = anthropic_load_config()
+        assert loaded["context_limits"]["qwen3.8"] == 262144
+        assert "NO EFFECT" not in caplog.text
+
+    def test_other_provider_namespaced_env_var_does_not_warn(self, caplog):
+        """``{"openai": {"context_limits": ...}}`` is the documented shape for the
+        OpenAI loader. The Anthropic loader consumes nothing from it, which is
+        correct, so it must not claim the config had no effect."""
+        cfg = '{"openai": {"context_limits": {"gpt-x": 400000}}}'
+        with patch.dict(os.environ, {"HEADROOM_MODEL_LIMITS": cfg}):
+            with caplog.at_level(logging.WARNING, logger="headroom.providers.anthropic"):
+                loaded = anthropic_load_config()
+        assert loaded == {"context_limits": {}, "pricing": {}}
+        assert "NO EFFECT" not in caplog.text
+
+    def test_anthropic_section_without_known_keys_still_warns(self, caplog):
+        """An explicit ``anthropic`` section that carries none of the consumed
+        keys is the same silent no-op as the flat shape, so it warns."""
+        cfg = '{"anthropic": {"qwen3.8": 262144}}'
+        with patch.dict(os.environ, {"HEADROOM_MODEL_LIMITS": cfg}):
+            with caplog.at_level(logging.WARNING, logger="headroom.providers.anthropic"):
+                anthropic_load_config()
+        assert "NO EFFECT" in caplog.text
+
+    def test_non_object_config_file_falls_back_to_defaults(self):
+        """A models.json whose top level is not an object must not crash."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config_dir = Path(tmpdir) / ".headroom"
+            config_dir.mkdir()
+            (config_dir / "models.json").write_text("[1, 2, 3]")
+
+            with patch.object(Path, "home", return_value=Path(tmpdir)):
+                loaded = anthropic_load_config()
+                assert loaded == {"context_limits": {}, "pricing": {}}
+
 
 class TestOpenAIModelFallback:
     """Tests for OpenAI provider model fallback."""
@@ -234,9 +386,23 @@ class TestOpenAIModelFallback:
         """Test fallback for unknown models."""
         provider = OpenAIProvider()
 
-        # Unknown model should get 128K default
-        limit = provider.get_context_limit("gpt-5-future")
+        # Unknown model should get 128K default. Deliberately a name that
+        # matches no known family prefix -- this used to say "gpt-5-future",
+        # which stopped being unknown once gpt-5 was added to _CONTEXT_LIMITS.
+        limit = provider.get_context_limit("gpt-9-imaginary")
         assert limit == 128000
+
+    def test_unknown_variant_inherits_its_family_limit(self):
+        """An unrecognized variant of a *known* family takes that family's limit.
+
+        This is the same prefix inheritance that gives "gpt-4o-2024-11-20" the
+        gpt-4o limit, and it is strictly better than dropping such a model to
+        the generic 128K default.
+        """
+        provider = OpenAIProvider()
+
+        assert provider.get_context_limit("gpt-5-future") == 272000
+        assert provider.get_context_limit("gpt-4.1-preview") == 1_047_576
 
     def test_no_exception_for_unknown_model(self):
         """Test that unknown models don't raise exceptions."""
@@ -296,6 +462,14 @@ class TestOpenAIConfigLoading:
             with patch.dict(os.environ, {"HEADROOM_MODEL_LIMITS": str(config_path)}):
                 loaded = openai_load_config()
                 assert loaded["pricing"]["test-model"] == [5.0, 15.0]
+
+    @pytest.mark.parametrize("raw", ["[1, 2, 3]", '"gpt-4"', "42", "true", "null"])
+    def test_non_object_env_var_falls_back_to_defaults(self, raw):
+        """A valid-JSON-but-not-an-object env var must warn and use defaults,
+        not crash provider init with AttributeError on ``loaded.get``."""
+        with patch.dict(os.environ, {"HEADROOM_MODEL_LIMITS": raw}):
+            loaded = openai_load_config()
+            assert loaded == {"context_limits": {}, "pricing": {}, "encodings": {}}
 
 
 class TestCrossProviderConsistency:

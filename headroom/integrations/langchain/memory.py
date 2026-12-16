@@ -5,16 +5,16 @@ chat message history that automatically compresses conversation history
 when it exceeds a token threshold.
 
 Example:
-    from langchain.memory import ConversationBufferMemory
-    from langchain_community.chat_message_histories import ChatMessageHistory
+    from langchain_core.chat_history import InMemoryChatMessageHistory
+    from langchain_core.runnables.history import RunnableWithMessageHistory
     from headroom.integrations import HeadroomChatMessageHistory
 
-    # Wrap any chat message history
-    base_history = ChatMessageHistory()
+    # Wrap any BaseChatMessageHistory
+    base_history = InMemoryChatMessageHistory()
     compressed_history = HeadroomChatMessageHistory(base_history)
 
-    # Use with ConversationBufferMemory (zero code changes to chain)
-    memory = ConversationBufferMemory(chat_memory=compressed_history)
+    # Use anywhere a chat history is accepted
+    chain = RunnableWithMessageHistory(llm, lambda sid: compressed_history)
 """
 
 from __future__ import annotations
@@ -53,7 +53,7 @@ def _check_langchain_available() -> None:
     if not LANGCHAIN_AVAILABLE:
         raise ImportError(
             "LangChain is required for this integration. "
-            "Install with: pip install headroom[langchain] "
+            'Install with: pip install "headroom-ai[langchain]" '
             "or: pip install langchain-core"
         )
 
@@ -67,30 +67,26 @@ class HeadroomChatMessageHistory(BaseChatMessageHistory):
     refactor in PR-B1+ replaces the old RollingWindow strategy with).
 
     This works with ANY memory type because it wraps at the storage layer:
-    - ConversationBufferMemory
-    - ConversationSummaryMemory
-    - ConversationBufferWindowMemory
+    - InMemoryChatMessageHistory
+    - RunnableWithMessageHistory, and LangGraph checkpointers
     - Redis, PostgreSQL, or any custom history
 
     Example:
-        from langchain.memory import ConversationBufferMemory
-        from langchain_community.chat_message_histories import ChatMessageHistory
+        from langchain_core.chat_history import InMemoryChatMessageHistory
+        from langchain_core.runnables.history import RunnableWithMessageHistory
         from headroom.integrations import HeadroomChatMessageHistory
 
         # Wrap base history
-        base = ChatMessageHistory()
+        base = InMemoryChatMessageHistory()
         compressed = HeadroomChatMessageHistory(
             base,
             compress_threshold_tokens=4000,
             keep_recent_turns=5,
         )
 
-        # Use with any memory class
-        memory = ConversationBufferMemory(chat_memory=compressed)
-
         # Messages are compressed automatically when accessed
-        chain = ConversationChain(llm=llm, memory=memory)
-        chain.invoke({"input": "Hello!"})
+        chain = RunnableWithMessageHistory(llm, lambda sid: compressed)
+        chain.invoke({"input": "Hello!"}, config={"configurable": {"session_id": "s1"}})
 
     Attributes:
         base_history: The underlying chat message history
@@ -143,15 +139,17 @@ class HeadroomChatMessageHistory(BaseChatMessageHistory):
         if not raw_messages:
             return []
 
-        # Count tokens
-        token_count = self._count_tokens(raw_messages)
+        # One counter for the threshold check, the pipeline and the saving:
+        # token_count - tokens_after is only meaningful in one unit (#5037).
+        token_counter = self._provider.get_token_counter(self._model)
+        token_count = self._count_tokens(raw_messages, token_counter)
 
         if token_count <= self._threshold:
             return list(raw_messages)
 
         # Apply compression
-        compressed = self._apply_compression(raw_messages)
-        tokens_after = self._count_tokens(compressed)
+        compressed = self._apply_compression(raw_messages, token_counter)
+        tokens_after = self._count_tokens(compressed, token_counter)
 
         self._compression_count += 1
         self._total_tokens_saved += token_count - tokens_after
@@ -191,23 +189,29 @@ class HeadroomChatMessageHistory(BaseChatMessageHistory):
         """Clear all messages from history."""
         self._base.clear()
 
-    def _count_tokens(self, messages: list[BaseMessage]) -> int:
+    def _count_tokens(self, messages: list[BaseMessage], token_counter: Any = None) -> int:
         """Count tokens in messages using provider's tokenizer.
 
         Args:
             messages: List of messages to count.
+            token_counter: The counter to count with; resolved from the
+                provider when omitted. Pass the same one to every count that
+                is compared with this one.
 
         Returns:
             Total token count.
         """
-        token_counter = self._provider.get_token_counter(self._model)
+        if token_counter is None:
+            token_counter = self._provider.get_token_counter(self._model)
         total = 0
         for msg in messages:
             content = msg.content if isinstance(msg.content, str) else str(msg.content)
             total += token_counter.count_text(content)
         return total
 
-    def _apply_compression(self, messages: list[BaseMessage]) -> list[BaseMessage]:
+    def _apply_compression(
+        self, messages: list[BaseMessage], token_counter: Any = None
+    ) -> list[BaseMessage]:
         """Apply live-zone-only compression to messages.
 
         After PR-B1, message-dropping is no longer a strategy — only
@@ -216,6 +220,8 @@ class HeadroomChatMessageHistory(BaseChatMessageHistory):
 
         Args:
             messages: Messages to compress.
+            token_counter: The caller's counter for this read, handed to the
+                pipeline so its decisions use the same unit.
 
         Returns:
             Messages with their live-zone content compressed where
@@ -232,11 +238,31 @@ class HeadroomChatMessageHistory(BaseChatMessageHistory):
         result = pipeline.apply(
             messages=openai_messages,
             model=self._model,
+            token_counter=token_counter,
             model_limit=self._threshold,
+            protect=[
+                index
+                for index, message in enumerate(messages)
+                if not isinstance(message.content, str)
+            ],
         )
 
-        # Convert back to LangChain format
-        return self._convert_from_openai(result.messages)
+        # The live-zone pipeline preserves message positions. Apply its content
+        # edits to the original LangChain objects so provider metadata, custom
+        # roles, tool artifacts and message IDs survive a history read.
+        if len(result.messages) != len(messages):
+            return list(messages)
+        restored = []
+        for original, before, after in zip(messages, openai_messages, result.messages, strict=True):
+            if before["role"] != after.get("role"):
+                return list(messages)
+            content = after.get("content", original.content)
+            restored.append(
+                original
+                if not isinstance(original.content, str) or content == original.content
+                else original.model_copy(update={"content": content})
+            )
+        return restored
 
     def _convert_to_openai(self, messages: list[BaseMessage]) -> list[dict[str, Any]]:
         """Convert LangChain messages to OpenAI format.
@@ -249,6 +275,8 @@ class HeadroomChatMessageHistory(BaseChatMessageHistory):
         """
         result = []
         for msg in messages:
+            # Keep the legacy router projection for token/intent analysis.
+            # Structured content stays native on the original message.
             content = msg.content if isinstance(msg.content, str) else str(msg.content)
 
             if isinstance(msg, SystemMessage):
@@ -257,7 +285,10 @@ class HeadroomChatMessageHistory(BaseChatMessageHistory):
                 result.append({"role": "user", "content": content})
             elif isinstance(msg, AIMessage):
                 entry: dict[str, Any] = {"role": "assistant", "content": content}
-                if hasattr(msg, "tool_calls") and msg.tool_calls:
+                if msg.tool_calls:
+                    # Preserve the existing routing policy for LangChain tool
+                    # results. This projection carries no reliable signal that
+                    # a rejected write did not change the file.
                     entry["tool_calls"] = msg.tool_calls
                 result.append(entry)
             elif isinstance(msg, ToolMessage):
@@ -275,36 +306,6 @@ class HeadroomChatMessageHistory(BaseChatMessageHistory):
                         "role": getattr(msg, "type", "user"),
                         "content": content,
                     }
-                )
-        return result
-
-    def _convert_from_openai(self, messages: list[dict[str, Any]]) -> list[BaseMessage]:
-        """Convert OpenAI format back to LangChain messages.
-
-        Args:
-            messages: OpenAI format messages.
-
-        Returns:
-            LangChain messages.
-        """
-        result: list[BaseMessage] = []
-        for msg in messages:
-            role = msg.get("role", "user")
-            content = msg.get("content", "")
-
-            if role == "system":
-                result.append(SystemMessage(content=content))
-            elif role == "user":
-                result.append(HumanMessage(content=content))
-            elif role == "assistant":
-                tool_calls = msg.get("tool_calls", [])
-                result.append(AIMessage(content=content, tool_calls=tool_calls))
-            elif role == "tool":
-                result.append(
-                    ToolMessage(
-                        content=content,
-                        tool_call_id=msg.get("tool_call_id", ""),
-                    )
                 )
         return result
 

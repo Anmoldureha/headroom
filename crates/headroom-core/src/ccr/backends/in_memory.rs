@@ -10,18 +10,22 @@
 //! workers (see `RUST_DEV.md` "Multi-worker deployment").
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 
-use crate::ccr::{CcrStore, DEFAULT_CAPACITY, DEFAULT_TTL};
+use crate::ccr::{max_lifetime_for, CcrStore, DEFAULT_CAPACITY, DEFAULT_TTL};
 
 /// In-memory CCR store backed by [`DashMap`] for sharded concurrent
 /// access.
 ///
-/// - **TTL**: 5 minutes by default. Entries past their TTL are dropped
-///   on the next `get` (lazy expiry — no background reaper thread).
+/// - **TTL**: 30 minutes by default, treated as an **idle window** —
+///   every successful `get` restarts the entry's clock (#2604), bounded
+///   by an absolute max lifetime of 8x the idle TTL measured from
+///   insertion. Entries past their window are dropped on the next `get`
+///   (lazy expiry — no background reaper thread).
 /// - **Capacity**: 1000 entries by default. When `put` would push us
 ///   past capacity, the oldest entry (per insertion order) is evicted.
 /// - **Concurrency**: gets and puts on distinct keys do not contend.
@@ -30,49 +34,95 @@ use crate::ccr::{CcrStore, DEFAULT_CAPACITY, DEFAULT_TTL};
 ///   small sweep.
 pub struct InMemoryCcrStore {
     map: DashMap<String, Entry>,
-    /// FIFO insertion order. Stale entries (already removed from `map`
-    /// via TTL expiry) are tolerated — `pop_front` + `map.remove` is a
-    /// no-op for missing keys, and capacity-bounded sweeps loop until
-    /// they actually evict a real entry.
-    order: Mutex<VecDeque<String>>,
+    /// FIFO insertion order as `(hash, seq)`. A queue item is live only
+    /// while `map[hash].seq == seq`: an entry removed by TTL expiry and
+    /// stored again later gets a new `seq`, so its old queue item can
+    /// neither evict the fresh entry nor pin it. Stale items are skipped
+    /// by eviction and dropped by `compact_order` once the queue grows
+    /// past twice the capacity.
+    order: Mutex<VecDeque<(String, u64)>>,
+    next_seq: AtomicU64,
+    /// Test-only pause point between inserting a fresh entry and
+    /// recording it in `order`, to reproduce writer interleavings.
+    #[cfg(test)]
+    after_insert_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test-only pause point in `get` after it saw an expired entry and
+    /// released the shard lock, before the atomic re-check and removal.
+    #[cfg(test)]
+    before_expired_remove_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     ttl: Duration,
+    max_lifetime: Duration,
     capacity: usize,
 }
 
 #[derive(Clone)]
 struct Entry {
     payload: String,
+    seq: u64,
     inserted: Instant,
+    last_accessed: Instant,
+}
+
+impl Entry {
+    /// Expired when idle past `ttl` OR older (since insertion) than
+    /// `max_lifetime` — the absolute ceiling that keeps constant access
+    /// from pinning an entry forever.
+    fn is_expired(&self, ttl: Duration, max_lifetime: Duration) -> bool {
+        self.last_accessed.elapsed() > ttl || self.inserted.elapsed() > max_lifetime
+    }
 }
 
 impl InMemoryCcrStore {
-    /// Default: 1000 entries, 5-minute TTL.
+    /// Default: 1000 entries, 30-minute idle TTL (8x max lifetime).
     pub fn new() -> Self {
         Self::with_capacity_and_ttl(DEFAULT_CAPACITY, DEFAULT_TTL)
     }
 
+    /// `ttl` is the idle window; the absolute max lifetime defaults to
+    /// 8x that (see [`crate::ccr::DEFAULT_MAX_LIFETIME_MULTIPLIER`]).
     pub fn with_capacity_and_ttl(capacity: usize, ttl: Duration) -> Self {
+        Self::with_capacity_and_ttls(capacity, ttl, max_lifetime_for(ttl))
+    }
+
+    /// Full-control constructor: idle window and absolute max lifetime
+    /// specified independently.
+    pub fn with_capacity_and_ttls(capacity: usize, ttl: Duration, max_lifetime: Duration) -> Self {
         Self {
             map: DashMap::with_capacity(capacity),
             order: Mutex::new(VecDeque::with_capacity(capacity)),
+            next_seq: AtomicU64::new(0),
+            #[cfg(test)]
+            after_insert_hook: Mutex::new(None),
+            #[cfg(test)]
+            before_expired_remove_hook: Mutex::new(None),
             ttl,
+            max_lifetime,
             capacity,
         }
     }
 
-    /// Sweep the order queue, dropping leading entries that no longer
-    /// exist in the map (already expired or evicted), then evict
-    /// real entries until `map.len() < capacity`. Called only from
-    /// `put` on a fresh-key insert path.
-    fn evict_until_under_capacity(&self) {
-        let mut guard = self.order.lock().expect("ccr order mutex poisoned");
+    /// Evict real entries, oldest first, until `map.len() < capacity`.
+    /// The caller holds the `order` lock, which serializes every
+    /// fresh-key insert, so no entry can be in the map without its
+    /// queue item while this runs.
+    fn evict_until_under_capacity(&self, guard: &mut VecDeque<(String, u64)>) {
         while self.map.len() >= self.capacity {
-            let Some(oldest) = guard.pop_front() else {
+            let Some((oldest, seq)) = guard.pop_front() else {
                 break;
             };
-            // `remove` is a no-op if `oldest` was already lazy-expired.
-            // Loop continues until we actually shrink the map.
-            self.map.remove(&oldest);
+            // Remove only the entry this queue item was recorded for. A
+            // stale item (the entry expired, or was stored again since)
+            // removes nothing, and the loop moves on to the next one.
+            self.map.remove_if(&oldest, |_, entry| entry.seq == seq);
+        }
+    }
+
+    /// Drop queue items whose entry is gone or was re-stored, so the
+    /// queue stays within a constant factor of the live entries even
+    /// when entries keep expiring through `get` without any eviction.
+    fn compact_order(&self, order: &mut VecDeque<(String, u64)>) {
+        if order.len() > self.capacity.max(16) * 2 {
+            order.retain(|(hash, seq)| self.map.get(hash).is_some_and(|e| e.seq == *seq));
         }
     }
 }
@@ -84,42 +134,64 @@ impl Default for InMemoryCcrStore {
 }
 
 impl CcrStore for InMemoryCcrStore {
+    fn capacity(&self) -> Option<usize> {
+        Some(self.capacity)
+    }
+
     fn put(&self, hash: &str, payload: &str) {
         // Idempotent re-store fast-path: same hash → overwrite payload
         // in place, leave the order queue alone. Common when the same
         // tool output flows through multiple times in a session.
         if let Some(mut existing) = self.map.get_mut(hash) {
+            let now = Instant::now();
             existing.payload = payload.to_string();
-            existing.inserted = Instant::now();
+            existing.inserted = now;
+            existing.last_accessed = now;
             return;
         }
 
-        // New entry. Cap-bound first (may sweep a few stale order
-        // entries), then insert and append to the FIFO queue.
-        if self.map.len() >= self.capacity {
-            self.evict_until_under_capacity();
+        // New entry. The capacity check, the insert and the queue append
+        // happen under one `order` lock, so a concurrent fresh insert can
+        // never sit in the map without its queue item (which would let
+        // eviction run out of queue while the map is still full). Lock
+        // order is always `order` then a map shard; no path takes `order`
+        // while holding a shard guard.
+        let mut order = self.order.lock().expect("ccr order mutex poisoned");
+        if let Some(mut existing) = self.map.get_mut(hash) {
+            // Another writer stored this hash while we waited for the lock.
+            let now = Instant::now();
+            existing.payload = payload.to_string();
+            existing.inserted = now;
+            existing.last_accessed = now;
+            return;
         }
+        if self.map.len() >= self.capacity {
+            self.evict_until_under_capacity(&mut order);
+        }
+        let now = Instant::now();
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let entry = Entry {
             payload: payload.to_string(),
-            inserted: Instant::now(),
+            seq,
+            inserted: now,
+            last_accessed: now,
         };
-        let prev = self.map.insert(hash.to_string(), entry);
-        if prev.is_none() {
-            // Truly new key — record in FIFO order. (If `prev.is_some()`
-            // it means another thread re-inserted between our get_mut
-            // miss and this insert; treat that as a fast-path overwrite
-            // and skip the queue append to avoid duplicates.)
-            self.order
-                .lock()
-                .expect("ccr order mutex poisoned")
-                .push_back(hash.to_string());
+        self.map.insert(hash.to_string(), entry);
+        #[cfg(test)]
+        if let Some(hook) = self.after_insert_hook.lock().expect("hook mutex").take() {
+            hook();
         }
+        order.push_back((hash.to_string(), seq));
+        self.compact_order(&mut order);
     }
 
     fn get(&self, hash: &str) -> Option<String> {
-        // Read path: shard read-lock, check TTL, clone payload out.
-        // No global lock involvement at all — distinct hashes hash to
-        // distinct shards and never contend.
+        // Hit path: shard write-lock (get_mut), check the idle window +
+        // max-lifetime ceiling, refresh `last_accessed`, clone payload
+        // out. The TTL is a sliding idle window (#2604): every hit
+        // restarts the clock, so an entry a session keeps touching does
+        // not expire mid-burst. Distinct hashes hash to distinct shards
+        // and never contend.
         //
         // Lazy expiry uses DashMap's `remove_if` so the check-and-remove
         // is atomic on the shard. An earlier 2-step (drop read lock,
@@ -130,8 +202,9 @@ impl CcrStore for InMemoryCcrStore {
         // load this manifested as "I just stored it; why is it gone?"
         // `remove_if` closes the window because the shard write lock
         // is held across both the predicate evaluation and the removal.
-        if let Some(entry) = self.map.get(hash) {
-            if entry.inserted.elapsed() <= self.ttl {
+        if let Some(mut entry) = self.map.get_mut(hash) {
+            if !entry.is_expired(self.ttl, self.max_lifetime) {
+                entry.last_accessed = Instant::now();
                 return Some(entry.payload.clone());
             }
         } else {
@@ -141,9 +214,20 @@ impl CcrStore for InMemoryCcrStore {
         // under the shard write lock; if it's still expired, evict.
         // Otherwise (a concurrent `put` refreshed it) leave it alone
         // and re-fetch its payload.
+        #[cfg(test)]
+        if let Some(hook) = self
+            .before_expired_remove_hook
+            .lock()
+            .expect("hook mutex")
+            .take()
+        {
+            hook();
+        }
         let was_removed = self
             .map
-            .remove_if(hash, |_, entry| entry.inserted.elapsed() > self.ttl)
+            .remove_if(hash, |_, entry| {
+                entry.is_expired(self.ttl, self.max_lifetime)
+            })
             .is_some();
         if was_removed {
             None
@@ -206,6 +290,80 @@ mod tests {
     }
 
     #[test]
+    fn reput_after_expiry_keeps_the_newest_entry() {
+        // a expires and is dropped by get(); b is stored; a is stored again
+        // (now the newest entry). At capacity, the oldest live entry is b,
+        // so storing c must evict b and keep the fresh a.
+        let store = InMemoryCcrStore::with_capacity_and_ttl(2, Duration::from_millis(30));
+        store.put("a", "old");
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(store.get("a"), None);
+        store.put("b", "2");
+        store.put("a", "fresh");
+        store.put("c", "3");
+        let a = store.get("a");
+        assert_eq!(store.get("b"), None, "b was the oldest live entry");
+        assert_eq!(
+            a.as_deref(),
+            Some("fresh"),
+            "fresh a was evicted instead of b"
+        );
+    }
+
+    #[test]
+    fn order_queue_stays_bounded_when_entries_expire_through_get() {
+        let store = InMemoryCcrStore::with_capacity_and_ttl(4, Duration::from_millis(1));
+        for i in 0..2000 {
+            let k = format!("k{i}");
+            store.put(&k, "v");
+            std::thread::sleep(Duration::from_millis(2));
+            assert_eq!(store.get(&k), None);
+        }
+        let n = store.order.lock().unwrap().len();
+        assert!(
+            n <= 32,
+            "order queue grew to {n} while the map held {}",
+            store.len()
+        );
+    }
+
+    #[test]
+    fn concurrent_fresh_inserts_never_exceed_capacity() {
+        use std::sync::{mpsc, Arc};
+        // Capacity 1. Writer A stores x and pauses after the map insert,
+        // before x is recorded in the order queue. Writer C then stores y.
+        // If C could run in that gap it would find no queue item to evict
+        // and leave both x and y in a capacity-1 store.
+        let store = Arc::new(InMemoryCcrStore::with_capacity_and_ttl(1, DEFAULT_TTL));
+        let (paused_tx, paused_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        *store.after_insert_hook.lock().unwrap() = Some(Box::new(move || {
+            paused_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }));
+        let a = {
+            let s = Arc::clone(&store);
+            std::thread::spawn(move || s.put("x", "1"))
+        };
+        paused_rx.recv().unwrap();
+        let c = {
+            let s = Arc::clone(&store);
+            std::thread::spawn(move || s.put("y", "2"))
+        };
+        // Give C time to run into the gap if it can.
+        std::thread::sleep(Duration::from_millis(200));
+        release_tx.send(()).unwrap();
+        a.join().unwrap();
+        c.join().unwrap();
+        assert!(
+            store.len() <= 1,
+            "capacity 1 store holds {} entries",
+            store.len()
+        );
+        assert_eq!(store.get("y").as_deref(), Some("2"));
+    }
+
+    #[test]
     fn store_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<InMemoryCcrStore>();
@@ -255,63 +413,37 @@ mod tests {
 
     #[test]
     fn expired_get_does_not_wipe_concurrent_refresh() {
-        // Regression for the TOCTOU race fixed in the audit-cleanup PR.
-        // Two threads contend on the SAME key:
-        //   - Thread A: stores fresh value, then `get` it many times.
-        //   - Thread B: keeps re-storing the same key with FRESH
-        //     timestamps in a tight loop (simulating a second worker
-        //     touching the same payload).
-        // With the old 2-step check-then-remove, A's `get` could see
-        // an "expired" entry, drop the read lock, and remove B's
-        // freshly-inserted entry between drop and remove. With
-        // `remove_if`, the predicate runs under the shard write lock,
-        // so the race window is closed.
-        use std::sync::Arc;
-        use std::thread;
+        // Regression for the TOCTOU race fixed in the audit-cleanup PR:
+        // `get` sees an expired entry and drops the shard lock; a
+        // concurrent `put` of the same hash stores a fresh entry; `get`
+        // must then leave that fresh entry alone (the old drop-then-
+        // `remove` wiped it). The hook pins that exact interleaving, and
+        // the seed is made expired by backdating it, so nothing depends
+        // on wall-clock timing: the refreshed entry has a 60 s idle TTL.
+        use std::sync::{mpsc, Arc};
+        let ttl = Duration::from_secs(60);
+        let store = Arc::new(InMemoryCcrStore::with_capacity_and_ttl(64, ttl));
+        store.put("k", "stale");
+        store.map.get_mut("k").unwrap().last_accessed = Instant::now()
+            .checked_sub(ttl * 2)
+            .expect("monotonic clock should be older than 2x the test TTL");
 
-        let store = Arc::new(InMemoryCcrStore::with_capacity_and_ttl(
-            64,
-            Duration::from_millis(20),
-        ));
-        let key = "shared_key";
-        let payload = "fresh";
-
-        // Seed.
-        store.put(key, payload);
-
-        let writer = {
-            let s = store.clone();
-            thread::spawn(move || {
-                // 200 fresh re-stores, racing the reader.
-                for _ in 0..200 {
-                    s.put(key, payload);
-                }
-            })
-        };
-
+        let (paused_tx, paused_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        *store.before_expired_remove_hook.lock().unwrap() = Some(Box::new(move || {
+            paused_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }));
         let reader = {
-            let s = store.clone();
-            thread::spawn(move || {
-                let mut hits = 0;
-                for _ in 0..200 {
-                    if s.get(key).as_deref() == Some(payload) {
-                        hits += 1;
-                    }
-                }
-                hits
-            })
+            let s = Arc::clone(&store);
+            std::thread::spawn(move || s.get("k"))
         };
+        paused_rx.recv().unwrap();
+        store.put("k", "fresh");
+        release_tx.send(()).unwrap();
 
-        writer.join().unwrap();
-        let hits = reader.join().unwrap();
-        // The entry must be live at the end (writer's last put won).
-        assert_eq!(store.get(key).as_deref(), Some(payload));
-        // Reader should have observed the live entry the vast majority
-        // of the time. Allow some misses on first iterations / TTL
-        // transitions but require strong majority.
-        assert!(
-            hits > 100,
-            "reader should mostly observe live entry, hits={hits}"
-        );
+        assert_eq!(reader.join().unwrap().as_deref(), Some("fresh"));
+        assert_eq!(store.get("k").as_deref(), Some("fresh"));
+        assert_eq!(store.len(), 1);
     }
 }
